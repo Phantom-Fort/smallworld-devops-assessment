@@ -1,0 +1,27 @@
+# Environments and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+db.sqlite3
+test_db.sqlite3
+
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+crash.log
+terraform.tfvars
+*.auto.tfvars
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp

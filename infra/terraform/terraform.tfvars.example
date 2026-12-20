@@ -1,0 +1,18 @@
+# Copy to terraform.tfvars and adjust. terraform.tfvars is gitignored.
+
+aws_region  = "eu-west-1"
+project     = "smallworld"
+environment = "prod"
+
+# Public API hostname. Leave empty to use the ALB DNS name only.
+api_domain = ""
+
+# Provide an ACM certificate ARN in eu-west-1 to enable HTTPS (port 80 will
+# redirect to 443). Leave empty for an HTTP-only demo.
+certificate_arn = ""
+
+# Optional: subscribe an email address to operations alarms.
+alert_email = ""
+
+# GitHub repository allowed to assume the deploy role via OIDC.
+github_repo = "Phantom-Fort/smallworld-devops-assessment"
