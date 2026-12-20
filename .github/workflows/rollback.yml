@@ -34,7 +34,7 @@ jobs:
           echo "Rolling back to image tag: ${{ inputs.image_tag }}"
 
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Authenticate to AWS with GitHub OIDC
         uses: aws-actions/configure-aws-credentials@v4
