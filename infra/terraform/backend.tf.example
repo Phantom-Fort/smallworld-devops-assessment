@@ -1,0 +1,13 @@
+# Copy to backend.tf and fill in for shared/remote state. The state file holds
+# generated database/Redis/application secrets, so it must be encrypted and
+# access-controlled, with versioning and locking enabled.
+#
+# terraform {
+#   backend "s3" {
+#     bucket       = "my-terraform-state-bucket"
+#     key          = "smallworld/prod/terraform.tfstate"
+#     region       = "eu-west-1"
+#     encrypt      = true
+#     use_lockfile = true
+#   }
+# }
