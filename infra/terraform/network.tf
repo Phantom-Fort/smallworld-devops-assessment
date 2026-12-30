@@ -1,7 +1,7 @@
 locals {
   azs                  = slice(data.aws_availability_zones.available.names, 0, 2)
-  public_subnet_cidrs  = ["10.20.1.0/24", "10.20.2.0/24"]
-  private_subnet_cidrs = ["10.20.11.0/24", "10.20.12.0/24"]
+  public_subnet_cidrs  = [cidrsubnet(var.vpc_cidr, 8, 1), cidrsubnet(var.vpc_cidr, 8, 2)]
+  private_subnet_cidrs = [cidrsubnet(var.vpc_cidr, 8, 11), cidrsubnet(var.vpc_cidr, 8, 12)]
 }
 
 resource "aws_vpc" "main" {
@@ -24,7 +24,7 @@ resource "aws_subnet" "public" {
   vpc_id                  = aws_vpc.main.id
   cidr_block              = local.public_subnet_cidrs[count.index]
   availability_zone       = local.azs[count.index]
-  map_public_ip_on_launch = true
+  map_public_ip_on_launch = false # the ALB and NAT gateways get their own addresses
 
   tags = { Name = "${var.project}-${var.environment}-public-${local.azs[count.index]}" }
 }

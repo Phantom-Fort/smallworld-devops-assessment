@@ -7,18 +7,15 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import ProcessingTask
+from .net import client_ip
 from .serializers import ProcessRequestSerializer, TaskStatusSerializer
 from .tasks import process_message
 
 logger = logging.getLogger(__name__)
 
 
-def _client_ip(request) -> str:
-    return request.META.get("REMOTE_ADDR", "-")
-
-
 class HealthView(APIView):
-    """Unauthenticated liveness/readiness probe for the load balancer."""
+    """Unauthenticated liveness probe. Does not check Postgres or Redis."""
 
     authentication_classes = []
     permission_classes = [AllowAny]
@@ -48,8 +45,6 @@ class ProcessView(APIView):
 
         try:
             async_result = process_message.delay(str(task.id))
-            task.celery_task_id = async_result.id or ""
-            task.save(update_fields=["celery_task_id", "updated_at"])
         except Exception:
             task.status = ProcessingTask.Status.FAILURE
             task.error = "failed to enqueue task"
@@ -62,6 +57,11 @@ class ProcessView(APIView):
                 {"detail": "Task queue is unavailable. Please retry shortly."},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
+
+        # Outside the try: the message is already queued, so an error here must
+        # not mark the task as failed.
+        task.celery_task_id = async_result.id or ""
+        task.save(update_fields=["celery_task_id", "updated_at"])
 
         logger.info(
             "task submitted",
@@ -102,7 +102,7 @@ class TaskStatusView(APIView):
                         "task_id": str(task_id),
                         "user_id": request.user.pk,
                         "outcome": "denied",
-                        "client_ip": _client_ip(request),
+                        "client_ip": client_ip(request),
                     },
                 )
             raise Http404

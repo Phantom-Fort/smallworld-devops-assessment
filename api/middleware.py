@@ -2,15 +2,19 @@ import ipaddress
 import logging
 import time
 
+from django.http import JsonResponse
+
+from .net import client_ip
+
 logger = logging.getLogger(__name__)
 
 
 class HealthCheckHostMiddleware:
-    """Allow ALB health checks that use the target's private IP as Host.
+    """Answer ALB health checks that use the target's private IP as Host.
 
-    ALB target health checks send the target IP in the Host header. Rather than
-    loosening ALLOWED_HOSTS, rewrite Host to a known allowed value only for the
-    exact health path and only when the supplied host is a private IP literal.
+    ALB target health checks send the target IP in the Host header, which is
+    never in ALLOWED_HOSTS. Rather than loosening ALLOWED_HOSTS, answer directly
+    for the exact health path and only when the host is a private IP literal.
     Every real API request still goes through strict ALLOWED_HOSTS validation.
     """
 
@@ -23,7 +27,7 @@ class HealthCheckHostMiddleware:
             host = raw_host.rsplit(":", 1)[0] if raw_host.count(":") == 1 else raw_host
             try:
                 if ipaddress.ip_address(host).is_private:
-                    request.META["HTTP_HOST"] = "localhost"
+                    return JsonResponse({"status": "ok"})
             except ValueError:
                 pass
         return self.get_response(request)
@@ -55,7 +59,7 @@ class RequestLoggingMiddleware:
                 "path": request.path,
                 "status_code": response.status_code,
                 "duration_ms": duration_ms,
-                "client_ip": request.META.get("REMOTE_ADDR", "-"),
+                "client_ip": client_ip(request),
             },
         )
         return response

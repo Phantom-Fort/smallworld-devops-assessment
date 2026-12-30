@@ -90,9 +90,58 @@ resource "aws_cloudwatch_log_metric_filter" "app_errors" {
   }
 }
 
+# Permanent task failures are logged by the worker, not the API.
+resource "aws_cloudwatch_log_metric_filter" "worker_errors" {
+  name           = "${var.project}-${var.environment}-worker-errors"
+  log_group_name = aws_cloudwatch_log_group.worker.name
+  pattern        = "{ $.level = \"error\" }"
+
+  metric_transformation {
+    name          = "AppErrors"
+    namespace     = "SmallWorld/API"
+    value         = "1"
+    default_value = "0"
+  }
+}
+
+# CloudWatch alarms cannot publish to a topic encrypted with the AWS managed
+# alias/aws/sns key, because its policy cannot grant CloudWatch access.
+data "aws_iam_policy_document" "alarms_key" {
+  statement {
+    sid       = "AccountAdministration"
+    actions   = ["kms:*"]
+    resources = ["*"]
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:root"]
+    }
+  }
+
+  statement {
+    sid       = "AllowCloudWatchAlarms"
+    actions   = ["kms:GenerateDataKey*", "kms:Decrypt"]
+    resources = ["*"]
+    principals {
+      type        = "Service"
+      identifiers = ["cloudwatch.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+  }
+}
+
+resource "aws_kms_key" "alarms" {
+  description         = "Encrypts the ${var.project}-${var.environment} alarms topic"
+  enable_key_rotation = true
+  policy              = data.aws_iam_policy_document.alarms_key.json
+}
+
 resource "aws_sns_topic" "alarms" {
   name              = "${var.project}-${var.environment}-alarms"
-  kms_master_key_id = "alias/aws/sns"
+  kms_master_key_id = aws_kms_key.alarms.arn
 }
 
 resource "aws_sns_topic_subscription" "email" {
@@ -118,7 +167,7 @@ resource "aws_cloudwatch_metric_alarm" "ownership_denied" {
 
 resource "aws_cloudwatch_metric_alarm" "app_errors" {
   alarm_name          = "${var.project}-${var.environment}-api-application-errors"
-  alarm_description   = "Structured error logs from the API"
+  alarm_description   = "Structured error logs from the API and worker"
   namespace           = "SmallWorld/API"
   metric_name         = "AppErrors"
   statistic           = "Sum"

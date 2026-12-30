@@ -29,6 +29,11 @@ output "ecs_tasks_security_group_id" {
   value = aws_security_group.ecs_tasks.id
 }
 
+output "github_build_role_arn" {
+  description = "Set as repository secret AWS_BUILD_ROLE_ARN for GitHub Actions."
+  value       = aws_iam_role.github_build.arn
+}
+
 output "github_deploy_role_arn" {
   description = "Set as repository secret AWS_DEPLOY_ROLE_ARN for GitHub Actions."
   value       = aws_iam_role.github_deploy.arn

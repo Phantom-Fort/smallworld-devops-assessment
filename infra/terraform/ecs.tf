@@ -101,9 +101,11 @@ locals {
     { name = "POSTGRES_PORT", value = "5432" },
     { name = "POSTGRES_DB", value = "smallworld" },
     { name = "POSTGRES_USER", value = "smallworld" },
+    { name = "POSTGRES_SSLMODE", value = "require" },
     { name = "REDIS_HOST", value = aws_elasticache_replication_group.redis.primary_endpoint_address },
     { name = "REDIS_PORT", value = "6379" },
     { name = "REDIS_TLS", value = "true" },
+    { name = "TRUSTED_PROXY_COUNT", value = "1" }, # the ALB
     { name = "LOG_LEVEL", value = "INFO" },
   ]
 

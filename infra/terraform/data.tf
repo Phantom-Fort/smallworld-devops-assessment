@@ -36,7 +36,7 @@ resource "aws_secretsmanager_secret_version" "app" {
 
 # ---------------------------------------------------------------------------
 # ElastiCache Redis: private subnets only, Multi-AZ with automatic failover,
-# encryption in transit + at rest, auth token required, AOF persistence.
+# encryption in transit + at rest, auth token required, daily snapshots.
 # ---------------------------------------------------------------------------
 resource "aws_elasticache_subnet_group" "redis" {
   name       = "${var.project}-${var.environment}-redis-subnets"

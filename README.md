@@ -53,7 +53,7 @@ flowchart TB
     end
 
     subgraph Data["Private data subnets — 2 AZs"]
-        REDIS[("ElastiCache Redis<br/>primary + replica · Multi-AZ<br/>TLS + auth token · AOF")]
+        REDIS[("ElastiCache Redis<br/>primary + replica · Multi-AZ<br/>TLS + auth token · snapshots")]
         RDS[("RDS Postgres Multi-AZ<br/>backups + PITR<br/>source of truth")]
     end
 
@@ -125,7 +125,7 @@ flowchart TB
            │        │ primary + replica │
            │        │ Multi-AZ failover │
            │        │ TLS + AUTH token  │
-           │        │ AOF persistence   │
+           │        │ daily snapshots   │
            │        │ private subnets   │
            │        │ SG ← tasks SG     │
            │        └────┬──────────────┘
@@ -181,9 +181,14 @@ flowchart TB
 ### Resilience and "nothing is lost"
 
 - **Postgres is the source of truth.** A row exists before queuing; Redis loss
-  cannot erase accepted work. RDS is Multi-AZ with 7-day backups and PITR.
+  cannot erase the record of accepted work. RDS is Multi-AZ with 7-day backups and
+  PITR. Known gap: if Redis loses a queued message, the row stays `PENDING`; nothing
+  re-queues it automatically yet (a scheduled sweep of old `PENDING` rows is the fix).
+- **A Redis outage degrades, not breaks.** Submissions return 503, status reads keep
+  working from Postgres, and app throttles fail open (the WAF limit still applies).
 - **Redis is not a single point of failure.** Replication group with 2 nodes,
-  automatic failover, Multi-AZ, AOF persistence, snapshots.
+  automatic failover, Multi-AZ, daily snapshots. (AOF is used in local Compose only;
+  ElastiCache does not support it on this engine version.)
 - **Tasks are idempotent.** Redelivery skips already-successful tasks; `acks_late`
   re-queues work if a worker dies; failures retry and finally stay visible as
   `FAILURE` in Postgres.
@@ -270,7 +275,7 @@ All endpoints except the health check require `Authorization: Token <token>`.
 
 | Method | Path | Purpose | Responses |
 |---|---|---|---|
-| GET | `/api/health/` | Liveness/readiness probe | 200 `{"status":"ok"}` |
+| GET | `/api/health/` | Liveness probe (does not check Postgres or Redis) | 200 `{"status":"ok"}` |
 | POST | `/api/process/` | Validate + queue task | 202 task_id · 400 invalid · 401 unauthenticated · 429 throttled · 503 queue unavailable |
 | GET | `/api/status/<uuid>/` | Task status for its owner | 200 status/result · 401 unauthenticated · 404 unknown or not owned · 429 throttled |
 
@@ -302,7 +307,7 @@ pip install -r requirements.txt
 python manage.py test --settings=config.settings_test -v 2
 ```
 
-12 tests pass, covering:
+18 tests pass, covering:
 
 - **Invalid input** — missing fields, malformed email, blank/oversized message,
   empty body → 400 and no task created.
@@ -318,7 +323,11 @@ python manage.py test --settings=config.settings_test -v 2
 - **Rate limiting** — third request under a 2/min override returns 429.
 - **Idempotency** — processing the same task twice returns the same result.
 - **Health check host handling** — private IP Host accepted for `/api/health/`
-  only; other paths still reject unknown hosts.
+  only, with production-like `ALLOWED_HOSTS`; other paths still reject unknown hosts.
+- **Failure handling** — a Redis outage gives 503 on submit and 200 on status;
+  processing errors are retried, then recorded as `FAILURE`.
+- **Production settings** — Celery starts with TLS Redis and verifies certificates;
+  the admin is off; `X-Forwarded-For` is trusted only from known proxies.
 
 CI runs `python manage.py test --settings=config.settings_test -v 2` on every
 push and pull request.
@@ -377,10 +386,10 @@ IDs cannot be enumerated for existence; the attempt is still logged as
   (no AWS permissions attached, because the app calls no AWS APIs). No wildcard
   actions on application resources.
 - **CI credentials:** GitHub Actions uses OIDC federation, not long-lived access
-  keys. The role trusts only
-  `repo:Phantom-Fort/smallworld-devops-assessment:environment:production`, can
-  push only to this stack's ECR repository, deploy only to ECS, and pass only the
-  two stack task roles to `ecs-tasks.amazonaws.com`.
+  keys, with two roles. The *build* role trusts only this repository's `main` branch
+  and can only push to this stack's ECR repository. The *deploy* role trusts only the
+  `production` environment, so it needs the reviewer's approval; it can roll only this
+  stack's services and pass only the two stack task roles to `ecs-tasks.amazonaws.com`.
 - **Other controls:** ECR immutable tags + scan on push; ALB drops invalid header
   fields; TLS 1.2+ policy when a certificate is supplied; S3 buckets for logs and
   CloudTrail block all public access, use SSE and versioning (CloudTrail also has
@@ -416,13 +425,13 @@ before exposing it to real users.
 | Area | Recommendation | In this repo |
 |---|---|---|
 | User authentication | Move from non-expiring DRF tokens to short-lived JWTs/OIDC access + refresh tokens with revocation, rotation and optional MFA; enforce lockout/velocity checks on login and password reset | Recommended |
-| Admin surface | Keep `/admin/` off the public internet (allow-list via ALB/WAF, VPN or SSO) or disable it where not needed; enforce MFA on any human admin accounts | Recommended (admin exists behind login) |
+| Admin surface | Keep `/admin/` off the public internet (allow-list via ALB/WAF, VPN or SSO) or disable it where not needed; enforce MFA on any human admin accounts | Implemented: `/admin/` is off unless `DJANGO_ENABLE_ADMIN=True` |
 | Authorization | Keep every queryset owner-scoped and add object-level tests for each new endpoint; avoid returning 403 where 404 prevents ID enumeration | Implemented (owner-scoped, 404, tests) |
 | Rate limiting | Combine WAF per-IP rules, bot control and edge rules with DRF per-scope throttles; add per-account limits on write actions such as post/like/comment (not just per IP, which shared NAT defeats) | Partly implemented (WAF + DRF Redis throttles) |
 | Input handling | Cap request body size at the edge, reject unexpected content types, validate with serializers, enable DRF/SQL-injection-safe ORM usage and never concatenate queries | Partly implemented (validation; add body-size limit at ALB/app) |
 | Transport and headers | ACM certificate with HTTP→HTTPS redirect only, TLS 1.2+ policy, HSTS, secure cookies, `SECURE_CONTENT_TYPE_NOSNIFF`, frame denial | Implemented when `certificate_arn` is set and `DJANGO_DEBUG=False` |
 | Network isolation | VPC endpoints for ECR, Secrets Manager, CloudWatch Logs and S3; replace 0.0.0.0/0:443 egress from tasks with those endpoints; keep all data stores in private subnets with SG allow-lists | Partly implemented (private subnets, SG allow-lists; add VPC endpoints) |
-| Redis hardening | Private subnets, TLS (`rediss://`), AUTH token, at-rest encryption, Multi-AZ failover, AOF snapshots, restricted command set/ACLs, scheduled auth-token rotation | Implemented except ACLs/token rotation |
+| Redis hardening | Private subnets, TLS (`rediss://`), AUTH token, at-rest encryption, Multi-AZ failover, snapshots, restricted command set/ACLs, scheduled auth-token rotation | Implemented except ACLs/token rotation |
 | Database hardening | Multi-AZ, storage encryption, automated backups + PITR, deletion protection, non-public endpoint, separate lower-privilege application DB user, `pgAudit`/log export, scheduled credential rotation; evaluate RDS IAM auth | Mostly implemented (add rotation, limited DB role, pgAudit) |
 | Secrets management | No secrets in code/images/task definitions; inject from Secrets Manager at runtime; rotation schedule; mask CI variables; encrypted locked Terraform state | Implemented except rotation schedule and remote state backend |
 | IAM least privilege | Separate execution/task roles, no attached policy on the task role, scoped `secretsmanager:GetSecretValue`, `iam:PassRole` conditioned to ECS, OIDC role narrowed to one repo/environment; avoid wildcard resources where the API permits narrowing | Implemented |
@@ -441,7 +450,8 @@ before exposing it to real users.
 
 ### CI pipeline (`.github/workflows/ci.yml`)
 
-1. **Test** — installs dependencies and runs the Django test suite.
+1. **Test and validate** — runs the Django test suite, checks for missing migrations
+   and validates the Terraform.
 2. **Build, scan, push** — builds the image, scans it with Trivy (fails on
    fixable CRITICAL/HIGH), authenticates to AWS via OIDC, and on `main` pushes an
    immutable tag `sha-<full-commit-sha>` to ECR.
@@ -460,6 +470,7 @@ One-time GitHub configuration:
 
 | Setting | Value |
 |---|---|
+| Secret `AWS_BUILD_ROLE_ARN` | `terraform output github_build_role_arn` |
 | Secret `AWS_DEPLOY_ROLE_ARN` | `terraform output github_deploy_role_arn` |
 | Variable `AWS_REGION` | e.g. `eu-west-1` |
 | Variable `ECR_REPOSITORY` | `terraform output ecr_repository_url` |
@@ -476,7 +487,8 @@ One-time GitHub configuration:
 1. Registers new api and worker task definition revisions with the new image tag.
 2. Runs Django migrations once as a one-off Fargate task with the **new** image;
    if migrations fail, services are not rolled.
-3. Updates both ECS services and waits for `services-stable`.
+3. Updates both ECS services, waits for `services-stable`, and fails the job if ECS
+   rolled a service back to an older revision.
 4. ECS deployment circuit breaker automatically rolls back a service whose tasks
    fail to stabilise. Terraform ignores task-definition drift so CI deployments
    are not reverted by the next `terraform apply`.
