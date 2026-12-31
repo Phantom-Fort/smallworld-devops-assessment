@@ -1,31 +1,35 @@
 # ---------------------------------------------------------------------------
 # Security groups: explicit allow-lists only, referenced by security group ID.
-# Default ingress/egress rules are removed (ingress = [], egress = []) and
-# replaced with least-privilege rules below.
+# Rules live only in the separate rule resources below. Do not add inline
+# ingress/egress arguments (not even []): the next apply would delete the rules.
+# Terraform already removes AWS's default allow-all egress rule on creation.
 # ---------------------------------------------------------------------------
 resource "aws_security_group" "alb" {
   name        = "${var.project}-${var.environment}-alb-sg"
   description = "Public ALB: HTTPS/HTTP in, API tasks out."
   vpc_id      = aws_vpc.main.id
-  ingress     = []
-  egress      = []
 
   tags = { Name = "${var.project}-${var.environment}-alb-sg" }
 }
 
+# The ALB is the public entry point, so 0.0.0.0/0 on 80 and 443 is intended.
+# Restricting it to the VPC makes the API unreachable. WAF filters this traffic,
+# and nothing behind the ALB accepts traffic from the internet.
+#trivy:ignore:AWS-0107
 resource "aws_vpc_security_group_ingress_rule" "alb_http" {
   security_group_id = aws_security_group.alb.id
   description       = "HTTP"
-  cidr_ipv4         = aws_vpc.main.cidr_block
+  cidr_ipv4         = "0.0.0.0/0"
   from_port         = 80
   to_port           = 80
   ip_protocol       = "tcp"
 }
 
+#trivy:ignore:AWS-0107
 resource "aws_vpc_security_group_ingress_rule" "alb_https" {
   security_group_id = aws_security_group.alb.id
   description       = "HTTPS"
-  cidr_ipv4         = aws_vpc.main.cidr_block
+  cidr_ipv4         = "0.0.0.0/0"
   from_port         = 443
   to_port           = 443
   ip_protocol       = "tcp"
@@ -44,8 +48,6 @@ resource "aws_security_group" "ecs_tasks" {
   name        = "${var.project}-${var.environment}-ecs-tasks-sg"
   description = "API and worker tasks: no inbound except from the ALB."
   vpc_id      = aws_vpc.main.id
-  ingress     = []
-  egress      = []
 
   tags = { Name = "${var.project}-${var.environment}-ecs-tasks-sg" }
 }
@@ -90,8 +92,6 @@ resource "aws_security_group" "redis" {
   name        = "${var.project}-${var.environment}-redis-sg"
   description = "Redis: reachable only by ECS tasks on 6379."
   vpc_id      = aws_vpc.main.id
-  ingress     = []
-  egress      = []
 
   tags = { Name = "${var.project}-${var.environment}-redis-sg" }
 }
@@ -109,8 +109,6 @@ resource "aws_security_group" "rds" {
   name        = "${var.project}-${var.environment}-rds-sg"
   description = "Postgres: reachable only by ECS tasks on 5432."
   vpc_id      = aws_vpc.main.id
-  ingress     = []
-  egress      = []
 
   tags = { Name = "${var.project}-${var.environment}-rds-sg" }
 }
@@ -195,6 +193,19 @@ resource "aws_cloudwatch_log_group" "waf" {
 resource "aws_wafv2_web_acl_logging_configuration" "alb" {
   resource_arn            = aws_wafv2_web_acl.alb.arn
   log_destination_configs = [aws_cloudwatch_log_group.waf.arn]
+
+  # WAF logs every request header, which would store API tokens in CloudWatch.
+  redacted_fields {
+    single_header {
+      name = "authorization"
+    }
+  }
+
+  redacted_fields {
+    single_header {
+      name = "cookie"
+    }
+  }
 }
 
 resource "aws_wafv2_web_acl_association" "alb" {

@@ -1,13 +1,20 @@
+import os
+import subprocess
+import sys
 from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
+from django.test import RequestFactory, SimpleTestCase, override_settings
 from django.urls import reverse
+from kombu.exceptions import OperationalError as BrokerError
+from redis.exceptions import ConnectionError as RedisConnectionError
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient, APITestCase
 from rest_framework.throttling import ScopedRateThrottle
 
 from .models import ProcessingTask
+from .net import client_ip
 from .tasks import process_message
 
 User = get_user_model()
@@ -147,11 +154,12 @@ class ProcessApiTests(APITestCase):
         )
 
     # --- health check host handling ---------------------------------------
+    @override_settings(ALLOWED_HOSTS=["api.example.com"])  # as in AWS: no localhost
     def test_health_check_accepts_private_ip_host(self):
         # ALB target health checks send the target's private IP as Host.
         response = self.client.get(reverse("health"), HTTP_HOST="10.20.11.15:8000")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data, {"status": "ok"})
+        self.assertEqual(response.json(), {"status": "ok"})
 
     def test_non_health_path_still_rejects_unknown_host(self):
         response = APIClient().get(reverse("health").replace("health", "process"), HTTP_HOST="10.20.11.15")
@@ -168,3 +176,73 @@ class ProcessApiTests(APITestCase):
         self.assertEqual(task.status, ProcessingTask.Status.SUCCESS)
         self.assertEqual(first, second)
         self.assertEqual(task.result, first)
+
+    # --- failure handling -------------------------------------------------
+    def test_redis_outage_returns_503_for_submit_and_keeps_status_working(self):
+        task = ProcessingTask.objects.create(owner=self.alice, **VALID_PAYLOAD)
+        with (
+            mock.patch.object(ScopedRateThrottle, "cache") as throttle_cache,
+            mock.patch("api.views.process_message.delay", side_effect=BrokerError("down")),
+            self.assertLogs("api", level="ERROR"),
+        ):
+            throttle_cache.get.side_effect = RedisConnectionError("down")
+            submit = self.client.post(self.process_url, VALID_PAYLOAD, format="json")
+            status = self.client.get(reverse(self.status_url_name, args=[task.id]))
+        self.assertEqual(submit.status_code, 503)
+        self.assertEqual(status.status_code, 200)
+        failed = ProcessingTask.objects.exclude(pk=task.pk).get()
+        self.assertEqual(failed.status, ProcessingTask.Status.FAILURE)
+
+    def test_transient_processing_error_is_retried(self):
+        task = ProcessingTask.objects.create(owner=self.alice, **VALID_PAYLOAD)
+        with mock.patch("api.tasks._simulate_processing", side_effect=[RuntimeError("x"), {"ok": 1}]):
+            process_message.apply(args=[str(task.id)], throw=False)
+        task.refresh_from_db()
+        self.assertEqual(task.status, ProcessingTask.Status.SUCCESS)
+
+    def test_exhausted_retries_are_recorded_as_failure(self):
+        task = ProcessingTask.objects.create(owner=self.alice, **VALID_PAYLOAD)
+        with (
+            mock.patch("api.tasks._simulate_processing", side_effect=RuntimeError("x")),
+            self.assertLogs("api.tasks", level="ERROR"),
+        ):
+            result = process_message.apply(
+                args=[str(task.id)], retries=process_message.max_retries, throw=False
+            )
+        task.refresh_from_db()
+        self.assertEqual(result.state, "FAILURE")
+        self.assertEqual(task.status, ProcessingTask.Status.FAILURE)
+        self.assertEqual(task.error, "processing failed after retries")
+
+    def test_admin_is_disabled_by_default(self):
+        self.assertEqual(self.client.get("/admin/login/").status_code, 404)
+
+
+class ClientIpTests(SimpleTestCase):
+    def test_forwarded_header_is_only_trusted_from_known_proxies(self):
+        request = RequestFactory().get(
+            "/", HTTP_X_FORWARDED_FOR="6.6.6.6, 203.0.113.9", REMOTE_ADDR="10.20.1.5"
+        )
+        with override_settings(TRUSTED_PROXY_COUNT=0):
+            self.assertEqual(client_ip(request), "10.20.1.5")
+        with override_settings(TRUSTED_PROXY_COUNT=1):
+            self.assertEqual(client_ip(request), "203.0.113.9")
+
+
+class ProductionSettingsTests(SimpleTestCase):
+    def test_celery_verifies_certificates_with_tls_redis(self):
+        """The real settings module, configured as in AWS, must load in Celery."""
+        code = (
+            "import ssl, django; django.setup()\n"
+            "from config.celery import app\n"
+            "app.backend\n"
+            "assert app.connection_for_write().ssl['ssl_cert_reqs'] == ssl.CERT_REQUIRED\n"
+        )
+        env = {
+            **os.environ,
+            "DJANGO_SETTINGS_MODULE": "config.settings",
+            "DJANGO_SECRET_KEY": "test-only",
+            "REDIS_URL": "rediss://:pw@redis.example.com:6379/0",
+        }
+        result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)

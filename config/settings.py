@@ -5,6 +5,7 @@ never hard-coded; when DEBUG is off the app refuses to start without them.
 """
 
 import os
+import ssl
 from urllib.parse import quote
 
 import dj_database_url
@@ -30,6 +31,13 @@ if not SECRET_KEY:
     SECRET_KEY = "dev-only-insecure-secret-key"
 
 ALLOWED_HOSTS = env_list("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1")
+
+# The API does not need the admin site, so its login page is off by default.
+ADMIN_ENABLED = env_bool("DJANGO_ENABLE_ADMIN", False)
+
+# Reverse proxies in front of the app that append to X-Forwarded-For (ALB = 1).
+# 0 ignores the header, because a direct client could forge it.
+TRUSTED_PROXY_COUNT = int(os.environ.get("TRUSTED_PROXY_COUNT", "0"))
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -88,6 +96,9 @@ elif os.environ.get("POSTGRES_HOST"):
         f"@{os.environ['POSTGRES_HOST']}:{os.environ.get('POSTGRES_PORT', '5432')}"
         f"/{os.environ.get('POSTGRES_DB', 'smallworld')}"
     )
+    # AWS sets "require"; unset leaves the libpq default for local Compose.
+    if os.environ.get("POSTGRES_SSLMODE"):
+        _database_url += f"?sslmode={quote(os.environ['POSTGRES_SSLMODE'], safe='')}"
     DATABASES = {"default": dj_database_url.parse(_database_url, conn_max_age=60)}
 else:
     DATABASES = {
@@ -124,8 +135,9 @@ REST_FRAMEWORK = {
         "rest_framework.permissions.IsAuthenticated",
     ],
     "DEFAULT_THROTTLE_CLASSES": [
-        "rest_framework.throttling.ScopedRateThrottle",
+        "api.throttling.ResilientScopedRateThrottle",
     ],
+    "NUM_PROXIES": TRUSTED_PROXY_COUNT,
     "DEFAULT_THROTTLE_RATES": {
         "process": os.environ.get("THROTTLE_PROCESS_RATE", "20/min"),
         "status": os.environ.get("THROTTLE_STATUS_RATE", "120/min"),
@@ -145,7 +157,6 @@ REDIS_URL = os.environ.get("REDIS_URL") or (
     if _redis_password
     else f"{_redis_scheme}://{_redis_host}:{_redis_port}/0"
 )
-_broker_base = REDIS_URL.rsplit("/", 1)[0]
 
 # Shared cache so DRF throttle counters are consistent across gunicorn workers
 # and multiple ECS tasks (LocMemCache would be per-process).
@@ -153,15 +164,22 @@ CACHES = {
     "default": {
         "BACKEND": "django.core.cache.backends.redis.RedisCache",
         "LOCATION": REDIS_URL,
+        # Fail fast so an unreachable Redis cannot tie up gunicorn workers.
+        "OPTIONS": {"socket_connect_timeout": 2, "socket_timeout": 2},
     }
 }
 
 CELERY_BROKER_URL = REDIS_URL
-CELERY_RESULT_BACKEND = f"{_broker_base}/1"
+if REDIS_URL.startswith("rediss://"):
+    # Celery disables certificate checks for rediss:// unless told otherwise.
+    CELERY_BROKER_USE_SSL = {"ssl_cert_reqs": ssl.CERT_REQUIRED}
+CELERY_BROKER_TRANSPORT_OPTIONS = {"socket_connect_timeout": 2}
+CELERY_TASK_PUBLISH_RETRY_POLICY = {"max_retries": 1, "interval_start": 0, "interval_step": 0.2}
+# No result backend: status and results live in Postgres (ProcessingTask).
+CELERY_TASK_IGNORE_RESULT = True
 CELERY_TASK_ALWAYS_EAGER = env_bool("CELERY_TASK_ALWAYS_EAGER", False)
 CELERY_TASK_EAGER_PROPAGATES = True
 CELERY_TASK_SERIALIZER = "json"
-CELERY_RESULT_SERIALIZER = "json"
 CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TIMEZONE = "UTC"
 # Reliability: a task is acknowledged only after it completes, and is

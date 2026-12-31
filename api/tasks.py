@@ -10,6 +10,8 @@ import time
 import uuid
 
 from celery import shared_task
+from celery.utils.time import get_exponential_backoff_interval
+from django.db import InterfaceError, OperationalError
 
 from .models import ProcessingTask
 
@@ -17,6 +19,10 @@ logger = logging.getLogger(__name__)
 
 # Deterministic namespace for synthetic output identifiers.
 _RESULT_NAMESPACE = uuid.UUID("6f1e2b8a-4d0c-4a41-9a5f-2d7a0c1b3e44")
+
+
+RETRY_BACKOFF_SECONDS = 5
+RETRY_BACKOFF_MAX_SECONDS = 60
 
 
 def _simulate_processing(message: str) -> dict:
@@ -39,9 +45,11 @@ def _simulate_processing(message: str) -> dict:
     name="api.process_message",
     acks_late=True,
     max_retries=3,
-    default_retry_delay=5,
-    retry_backoff=True,
-    retry_backoff_max=60,
+    # Database blips (e.g. an RDS failover) are retried here. Processing errors
+    # are retried explicitly below so the final failure can be recorded.
+    autoretry_for=(OperationalError, InterfaceError),
+    retry_backoff=RETRY_BACKOFF_SECONDS,
+    retry_backoff_max=RETRY_BACKOFF_MAX_SECONDS,
 )
 def process_message(self, task_id: str) -> dict:
     try:
@@ -68,7 +76,7 @@ def process_message(self, task_id: str) -> dict:
 
     try:
         result = _simulate_processing(task.message)
-    except Exception as exc:  # pragma: no cover - defensive
+    except Exception as exc:
         if self.request.retries < self.max_retries:
             logger.warning(
                 "processing failed, retrying",
@@ -78,7 +86,15 @@ def process_message(self, task_id: str) -> dict:
                     "outcome": f"attempt_{self.request.retries + 1}",
                 },
             )
-            raise self.retry(exc=exc)
+            raise self.retry(
+                exc=exc,
+                countdown=get_exponential_backoff_interval(
+                    factor=RETRY_BACKOFF_SECONDS,
+                    retries=self.request.retries,
+                    maximum=RETRY_BACKOFF_MAX_SECONDS,
+                    full_jitter=True,
+                ),
+            )
         task.status = ProcessingTask.Status.FAILURE
         task.error = "processing failed after retries"
         task.save(update_fields=["status", "error", "updated_at"])

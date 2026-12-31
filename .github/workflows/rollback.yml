@@ -22,22 +22,35 @@ jobs:
   rollback:
     name: Roll back ECS services
     runs-on: ubuntu-latest
+    # Shared with the deploy job in ci.yml.
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
     environment:
       name: production
     permissions:
       contents: read
       id-token: write
     steps:
-      - name: Record rollback reason
+      - name: Validate input and record rollback reason
+        # Inputs are passed as environment variables, never pasted into the
+        # script, so they cannot inject shell commands.
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          REASON: ${{ inputs.reason }}
         run: |
-          echo "Rollback reason: ${{ inputs.reason }}"
-          echo "Rolling back to image tag: ${{ inputs.image_tag }}"
+          if ! [[ "$IMAGE_TAG" =~ ^sha-[0-9a-f]{40}$ ]]; then
+            echo "image_tag must look like sha-<40-character commit SHA>" >&2
+            exit 1
+          fi
+          printf 'Rollback reason: %s\n' "$REASON"
+          printf 'Rolling back to image tag: %s\n' "$IMAGE_TAG"
 
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Authenticate to AWS with GitHub OIDC
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
